@@ -4,8 +4,10 @@ import re
 import json
 import random
 import time
+import argparse
 from datetime import datetime
 from urllib.parse import quote, unquote
+from pathlib import Path
 
 from crawl4ai import AsyncWebCrawler
 from crawl4ai.async_configs import BrowserConfig, CrawlerRunConfig, CacheMode
@@ -19,49 +21,145 @@ USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15",
 ]
 
-DEFAULT_HEADERS = {
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Connection": "keep-alive",
-    "Upgrade-Insecure-Requests": "1",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
-    "sec-ch-ua": '"Chromium";v="124", "Microsoft Edge";v="124", "Not-A.Brand";v="99"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-}
+
+def convert_cookie_format(plugin_cookies):
+    """
+    将 EditThisCookie/Cookie-Editor 格式的 cookies 转换为 crawl4ai 需要的格式
+    支持的格式:
+    - EditThisCookie: {"name": "...", "value": "...", "domain": "...", "path": "...", ...}
+    - Cookie-Editor: 同样的格式
+    """
+    if not plugin_cookies:
+        return []
+    
+    if not isinstance(plugin_cookies, list):
+        raise ValueError("Cookie 文件格式错误，应为数组格式")
+    
+    converted = []
+    for cookie in plugin_cookies:
+        if not isinstance(cookie, dict):
+            continue
+        
+        name = cookie.get("name")
+        value = cookie.get("value")
+        domain = cookie.get("domain", ".zhihu.com")
+        
+        if not name or value is None:
+            continue
+        
+        converted_cookie = {
+            "name": name,
+            "value": value,
+        }
+        
+        if domain:
+            converted_cookie["domain"] = domain
+        
+        path = cookie.get("path", "/")
+        if path:
+            converted_cookie["path"] = path
+        
+        http_only = cookie.get("httpOnly")
+        if http_only is not None:
+            converted_cookie["httpOnly"] = http_only
+        
+        secure = cookie.get("secure")
+        if secure is not None:
+            converted_cookie["secure"] = secure
+        
+        converted.append(converted_cookie)
+    
+    return converted
 
 
 class ZhihuCrawler:
     def __init__(self, output_dir="zhihu_articles", cookies_file=None):
         self.output_dir = output_dir
         self.links_file = os.path.join(output_dir, "article_links.json")
+        
+        if cookies_file is None:
+            cookies_file = self._find_default_cookies_file()
+        
+        if not cookies_file or not os.path.exists(cookies_file):
+            raise FileNotFoundError(
+                f"\n{'='*60}\n"
+                f"错误: 未找到 Cookie 文件！\n"
+                f"{'='*60}\n\n"
+                f"本脚本需要知乎登录后的 Cookie 才能正常工作。\n\n"
+                f"获取 Cookie 方法:\n"
+                f"  1. 安装浏览器插件 (EditThisCookie 或 Cookie-Editor)\n"
+                f"  2. 登录知乎网站 (https://www.zhihu.com)\n"
+                f"  3. 点击插件图标，导出 Cookie 为 JSON 格式\n"
+                f"  4. 将导出的文件保存为 cookie.json 放在脚本同目录下\n"
+                f"     或使用 --cookies 参数指定文件路径\n\n"
+                f"当前查找的位置: \n"
+                f"  - 当前目录: {os.getcwd()}\\cookie.json\n"
+                f"  - 脚本目录: {os.path.dirname(os.path.abspath(__file__))}\\cookie.json\n"
+                f"{'='*60}\n"
+            )
+        
         self.cookies_file = cookies_file
-        self.cookies = self._load_cookies()
+        self.raw_cookies = self._load_cookies()
+        self.converted_cookies = convert_cookie_format(self.raw_cookies)
+        
+        if not self.converted_cookies:
+            raise ValueError(
+                f"\n{'='*60}\n"
+                f"错误: Cookie 文件为空或格式不正确！\n"
+                f"{'='*60}\n\n"
+                f"请确保 Cookie 文件包含有效的知乎登录信息。\n"
+                f"当前文件: {cookies_file}\n"
+                f"{'='*60}\n"
+            )
+        
+        print(f"成功加载 Cookie 文件: {cookies_file}")
+        print(f"共 {len(self.converted_cookies)} 个 Cookie\n")
+        
         self.ensure_output_dir()
-
+    
+    def _find_default_cookies_file(self):
+        script_dir = Path(__file__).parent.absolute()
+        cwd = Path.cwd().absolute()
+        
+        possible_paths = [
+            cwd / "cookie.json",
+            cwd / "cookies.json",
+            script_dir / "cookie.json",
+            script_dir / "cookies.json",
+        ]
+        
+        for path in possible_paths:
+            if path.exists():
+                return str(path)
+        
+        return None
+    
     def _load_cookies(self):
-        if self.cookies_file and os.path.exists(self.cookies_file):
-            try:
-                with open(self.cookies_file, 'r', encoding='utf-8') as f:
-                    cookies = json.load(f)
-                print(f"已从 {self.cookies_file} 加载 {len(cookies)} 个 cookie")
-                return cookies
-            except Exception as e:
-                print(f"加载 cookies 失败: {e}")
-        return []
-
+        try:
+            with open(self.cookies_file, 'r', encoding='utf-8') as f:
+                cookies = json.load(f)
+            return cookies
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"\n{'='*60}\n"
+                f"错误: Cookie 文件不是有效的 JSON 格式！\n"
+                f"{'='*60}\n\n"
+                f"错误详情: {e}\n\n"
+                f"请确保使用 EditThisCookie 或 Cookie-Editor 插件导出的 JSON 格式。\n"
+                f"当前文件: {self.cookies_file}\n"
+                f"{'='*60}\n"
+            )
+        except Exception as e:
+            raise RuntimeError(f"读取 Cookie 文件失败: {e}")
+    
     def ensure_output_dir(self):
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir)
-
-    def get_search_url(self, keyword, page=1):
+    
+    def get_search_url(self, keyword):
         encoded_keyword = quote(keyword)
         return f"https://www.zhihu.com/search?type=content&q={encoded_keyword}"
-
+    
     def extract_article_links(self, markdown_content, search_keyword):
         links = []
         
@@ -77,7 +175,7 @@ class ZhihuCrawler:
                     links.append(match)
         
         return links
-
+    
     def save_links(self, links, keyword):
         data = {
             "keyword": keyword,
@@ -90,20 +188,20 @@ class ZhihuCrawler:
             json.dump(data, f, ensure_ascii=False, indent=2)
         
         print(f"已保存 {len(links)} 个文章链接到 {self.links_file}")
-
+    
     def load_links(self):
         if os.path.exists(self.links_file):
             with open(self.links_file, 'r', encoding='utf-8') as f:
                 return json.load(f)
         return None
-
+    
     def sanitize_filename(self, title):
         safe_title = re.sub(r'[\\/:*?"<>|]', '', title)
         safe_title = safe_title.strip()[:50]
         if not safe_title:
             safe_title = "untitled"
         return safe_title
-
+    
     def save_article(self, url, title, content):
         safe_title = self.sanitize_filename(title)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -125,11 +223,11 @@ class ZhihuCrawler:
         
         print(f"文章已保存: {filepath}")
         return filepath
-
+    
     def random_delay(self, min_seconds=1, max_seconds=3):
         delay = random.uniform(min_seconds, max_seconds)
         time.sleep(delay)
-
+    
     def get_browser_config(self, headless=True):
         user_agent = random.choice(USER_AGENTS)
         
@@ -138,12 +236,6 @@ class ZhihuCrawler:
             "--disable-infobars",
             "--no-sandbox",
             "--disable-dev-shm-usage",
-            "--disable-background-networking",
-            "--disable-sync",
-            "--metrics-recording-only",
-            "--disable-default-apps",
-            "--mute-audio",
-            "--no-first-run",
             "--ignore-certificate-errors",
         ]
         
@@ -156,13 +248,11 @@ class ZhihuCrawler:
             enable_stealth=True,
             extra_args=extra_args,
             ignore_https_errors=True,
+            cookies=self.converted_cookies,
         )
         
-        if self.cookies:
-            config.cookies = self.cookies
-        
         return config
-
+    
     def get_run_config(self, **kwargs):
         defaults = {
             "cache_mode": CacheMode.BYPASS,
@@ -172,8 +262,8 @@ class ZhihuCrawler:
         }
         defaults.update(kwargs)
         return CrawlerRunConfig(**defaults)
-
-    async def search_articles(self, keyword, max_pages=3, headless=True):
+    
+    async def search_articles(self, keyword, headless=True):
         print(f"\n{'='*60}")
         print(f"开始搜索知乎文章，关键词: {keyword}")
         print(f"{'='*60}\n")
@@ -187,12 +277,12 @@ class ZhihuCrawler:
             home_result = await crawler.arun(
                 url="https://www.zhihu.com",
                 config=self.get_run_config(
-                    wait_for="header.AppHeader",
+                    timeout=60000,
                 )
             )
             
             if not home_result.success:
-                print(f"访问知乎首页失败: {home_result.error_message}")
+                print(f"访问知乎首页警告: {home_result.error_message}")
                 print("尝试继续搜索...")
             
             self.random_delay(2, 4)
@@ -203,7 +293,6 @@ class ZhihuCrawler:
             result = await crawler.arun(
                 url=search_url,
                 config=self.get_run_config(
-                    wait_for=".SearchMain",
                     timeout=60000,
                 )
             )
@@ -221,14 +310,14 @@ class ZhihuCrawler:
                     
                     scroll_js = f"""
                     window.scrollBy(0, {800 + scroll_round * 200});
-                    await new Promise(r => setTimeout(r, 1000));
+                    await new Promise(r => setTimeout(r, 1500));
                     """
                     
                     scroll_result = await crawler.arun(
                         url=search_url,
                         config=self.get_run_config(
                             js_code=[scroll_js],
-                            wait_for=1000,
+                            wait_for=1500,
                         )
                     )
                     
@@ -246,22 +335,14 @@ class ZhihuCrawler:
                     else:
                         print(f"第 {scroll_round + 1} 次滚动失败: {scroll_result.error_message}")
             else:
-                print(f"\n搜索页面访问失败: {result.error_message}")
-                print("\n" + "="*60)
-                print("重要提示：知乎反爬虫机制拦截了请求")
-                print("="*60)
-                print("\n可能的解决方案：")
-                print("1. 使用浏览器 cookies（需登录知乎后导出）")
-                print("2. 设置 headless=False 以可视化模式运行")
-                print("3. 降低请求频率")
-                print("\n如何获取 cookies：")
-                print("1. 登录知乎网站")
-                print("2. 按 F12 打开开发者工具")
-                print("3. 切换到 Application 标签")
-                print("4. 左侧找到 Cookies -> https://www.zhihu.com")
-                print("5. 将 cookies 导出为 JSON 格式")
-                print("6. 使用 --cookies 参数指定 cookies 文件路径")
-                print("="*60)
+                print(f"\n{'='*60}")
+                print(f"搜索页面访问失败: {result.error_message}")
+                print(f"{'='*60}\n")
+                print("可能的原因:")
+                print("  1. Cookie 已过期，请重新导出")
+                print("  2. 知乎需要验证码验证")
+                print("  3. 网络连接问题")
+                print(f"\n建议: 使用 --headless false 参数运行，查看浏览器中的实际情况")
                 return []
         
         all_links = list(set(all_links))
@@ -276,7 +357,7 @@ class ZhihuCrawler:
         self.save_links(all_links, keyword)
         
         return all_links
-
+    
     async def crawl_articles(self, links=None, headless=True):
         if links is None:
             saved_data = self.load_links()
@@ -303,12 +384,12 @@ class ZhihuCrawler:
             home_result = await crawler.arun(
                 url="https://www.zhihu.com",
                 config=self.get_run_config(
-                    wait_for="header.AppHeader",
+                    timeout=60000,
                 )
             )
             
             if not home_result.success:
-                print(f"访问知乎首页失败: {home_result.error_message}")
+                print(f"访问知乎首页警告: {home_result.error_message}")
             
             self.random_delay(2, 4)
             
@@ -358,13 +439,34 @@ class ZhihuCrawler:
 
 
 async def main():
-    import argparse
-    
-    parser = argparse.ArgumentParser(description='知乎文章爬取工具 (基于 Crawl4AI)')
-    parser.add_argument('--cookies', type=str, help='Cookies 文件路径 (JSON 格式)')
-    parser.add_argument('--headless', type=str, default='true', help='是否使用无头模式 (true/false)')
+    parser = argparse.ArgumentParser(
+        description='知乎文章爬取工具 (基于 Crawl4AI)',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''
+示例用法:
+  python zhihu_crawler.py                          # 交互式运行
+  python zhihu_crawler.py --keyword "编程"         # 指定关键词搜索
+  python zhihu_crawler.py --cookies my_cookies.json # 指定 Cookie 文件
+  python zhihu_crawler.py --headless false          # 可视化模式运行
+  python zhihu_crawler.py --mode 1 --keyword "编程" # 模式1: 搜索并爬取
+
+操作模式:
+  1. 搜索并爬取文章 (完整流程)
+  2. 仅搜索文章 (保存链接)
+  3. 仅爬取文章 (使用已保存的链接)
+
+Cookie 文件要求:
+  - 使用 EditThisCookie 或 Cookie-Editor 插件导出
+  - JSON 格式，包含 name, value, domain 等字段
+  - 默认查找当前目录或脚本目录下的 cookie.json / cookies.json
+        '''
+    )
+    parser.add_argument('--cookies', type=str, help='Cookie 文件路径 (JSON 格式)')
+    parser.add_argument('--headless', type=str, default='true', 
+                        help='是否使用无头模式 (true/false，默认: true)')
     parser.add_argument('--keyword', type=str, help='搜索关键词 (可选，不提供则交互式输入)')
-    parser.add_argument('--mode', type=int, choices=[1, 2, 3], help='操作模式: 1=搜索并爬取, 2=仅搜索, 3=仅爬取')
+    parser.add_argument('--mode', type=int, choices=[1, 2, 3], 
+                        help='操作模式: 1=搜索并爬取, 2=仅搜索, 3=仅爬取')
     
     args = parser.parse_args()
     
@@ -375,10 +477,11 @@ async def main():
     print("知乎文章爬取工具 (基于 Crawl4AI)")
     print("=" * 60)
     
-    if cookies_file:
-        print(f"\n使用 cookies 文件: {cookies_file}")
-    
-    crawler = ZhihuCrawler(cookies_file=cookies_file)
+    try:
+        crawler = ZhihuCrawler(cookies_file=cookies_file)
+    except (FileNotFoundError, ValueError, RuntimeError) as e:
+        print(str(e))
+        return
     
     mode = args.mode
     keyword = args.keyword
